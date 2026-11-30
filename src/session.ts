@@ -16,10 +16,10 @@ import type {
 } from "@agentclientprotocol/sdk/unstable";
 
 import { isRecord } from "./guards.ts";
-import { put, without } from "./immutable.ts";
 import { isPlanUpdate, nextPlan, type Plan } from "./plan.ts";
 
-/** The agent settings a client can change, named by ACP's config-option categories. */
+const CANCEL_GRACE_MS = 5000;
+
 type OptionCategory = "model" | "thought_level" | "mode";
 
 export interface AgentCommand {
@@ -43,7 +43,6 @@ export interface Choice {
 	description: string | undefined;
 }
 
-/** Immutable snapshot of one tool call the agent made. A new snapshot replaces it on every update. */
 export interface ToolView {
 	readonly id: string;
 	readonly kind: ToolKind;
@@ -52,10 +51,8 @@ export interface ToolView {
 	readonly status: ToolCallStatus;
 	readonly content: readonly ToolCallContent[];
 	readonly rawOutput: unknown;
-	/** Output so far of the client terminals the tool call shows, in order. */
 	readonly terminalOutput: string;
 	readonly decision: "allowed" | "declined" | undefined;
-	/** No further updates will arrive: the tool finished or its turn ended. */
 	readonly settled: boolean;
 }
 
@@ -72,16 +69,16 @@ export interface AgentPort {
 	setConfigOption(sessionId: string, configId: string, value: string): Promise<SessionConfigOption[]>;
 }
 
+export type SessionChange = "catalog" | "plan" | "status";
+
 export interface SessionHooks {
-	/** Resolves with the option the user picked, or undefined when nobody decided. */
 	askPermission(
 		tool: ToolView,
 		options: PermissionOption[],
 		signal: AbortSignal,
 	): Promise<PermissionOption | undefined>;
-	/** Answers a structured question from the agent; cancelled when nobody can answer. */
 	elicit(request: CreateElicitationRequest, signal: AbortSignal): Promise<CreateElicitationResponse>;
-	changed(): void;
+	changed(kind: SessionChange): void;
 }
 
 type Stack<T> = { readonly head: T; readonly tail: Stack<T> } | undefined;
@@ -92,21 +89,10 @@ function reversed<T>(stack: Stack<T>): Stack<T> {
 	return result;
 }
 
-/**
- * Ordered events of one prompt turn. Each event goes to one reader. The queue is two immutable
- * lists, so adding and taking an event are constant time on average without changing either list.
- */
 export class Turn {
 	#front: Stack<TurnEvent>;
 	#back: Stack<TurnEvent>;
 	#waiting: readonly (() => void)[] = [];
-	#halting: Promise<boolean> | undefined;
-
-	/** Runs `halt` once for this turn; later callers share its result. */
-	haltOnce(halt: () => Promise<boolean>): Promise<boolean> {
-		this.#halting ??= halt();
-		return this.#halting;
-	}
 
 	push(event: TurnEvent) {
 		this.#back = { head: event, tail: this.#back };
@@ -127,7 +113,6 @@ export class Turn {
 		return head;
 	}
 
-	/** The next event. With a signal, resolves with undefined once it aborts and nothing is queued. */
 	next(): Promise<TurnEvent>;
 	next(signal: AbortSignal | undefined): Promise<TurnEvent | undefined>;
 	async next(signal?: AbortSignal): Promise<TurnEvent | undefined> {
@@ -146,7 +131,6 @@ export class Turn {
 		}
 	}
 
-	/** Takes the next event only when it is a tool call that has already arrived. */
 	takeTool(): ToolView | undefined {
 		const head = this.#peek();
 		if (head?.type !== "tool") return undefined;
@@ -168,25 +152,21 @@ export class AcpSession {
 	readonly id: string;
 	readonly tier: string | undefined;
 	readonly cwd: string;
-	/** Where Pi writes files for the agent: the session's directory and its extra ones. */
 	readonly workspaces: readonly string[];
-	/** Model ids the agent lists with the thinking level spelled out, such as `gemini-x-high`. */
 	readonly variants: readonly string[];
 	#title: string | undefined;
 	#turns = 0;
 	#options: SessionConfigOption[];
 	#usage: { used: number; size: number } | undefined;
 	#commands: readonly AgentCommand[] | undefined;
-	/** Latest output of each client terminal of this session, released ones until the next turn. */
-	#terminals: ReadonlyMap<string, string> = new Map();
-	/** Terminals released during the turn; their output is dropped when the next turn starts. */
-	#released: ReadonlySet<string> = new Set();
+	#terminals = new Map<string, string>();
+	#released = new Set<string>();
 	#plan: Plan | undefined;
-	#tools: ReadonlyMap<string, ToolView> = new Map();
-	/** The previous turn's tool calls; a late update to one of them is not a new call. */
-	#endedTools: ReadonlySet<string> = new Set();
-	#watchers: ReadonlyMap<string, readonly ((tool: ToolView) => void)[]> = new Map();
+	#tools = new Map<string, ToolView>();
+	#endedTools = new Set<string>();
+	#watchers = new Map<string, ((tool: ToolView) => void)[]>();
 	#turn: Turn | undefined;
+	#halting: Promise<boolean> | undefined;
 	#dialogs = new AbortController();
 	#port: AgentPort;
 	#hooks: SessionHooks;
@@ -223,7 +203,6 @@ export class AcpSession {
 		return this.#turn;
 	}
 
-	/** The commands the agent last listed for this session; undefined until it lists them. */
 	get commands() {
 		return this.#commands;
 	}
@@ -261,23 +240,24 @@ export class AcpSession {
 		if (!option || !this.choices(category).some((c) => c.value === value)) return "unavailable";
 		if (option.currentValue === value) return "unchanged";
 		this.#options = await this.#port.setConfigOption(this.id, option.id, value);
-		this.#hooks.changed();
+		this.#hooks.changed("catalog");
 		return this.current(category) === value ? "set" : "unavailable";
 	}
 
 	startTurn(prompt: ContentBlock[]): Turn {
+		this.#dialogs.abort();
 		const turn = new Turn();
 		this.#turns += 1;
 		this.#turn = turn;
+		this.#halting = undefined;
 		this.#settleTools();
 		this.#endedTools = new Set(this.#tools.keys());
-		this.#tools = new Map();
-		this.#terminals = new Map([...this.#terminals].filter(([id]) => !this.#released.has(id)));
-		this.#released = new Set();
+		this.#tools.clear();
+		for (const id of this.#released) this.#terminals.delete(id);
+		this.#released.clear();
 		const dialogs = new AbortController();
 		this.#dialogs = dialogs;
 		const finish = (event: TurnEvent) => {
-			// A permission question outlives its turn only by mistake; it must not be answerable later.
 			dialogs.abort();
 			if (this.#turn === turn || this.#turn === undefined) this.#settleTools();
 			turn.push(event);
@@ -294,18 +274,45 @@ export class AcpSession {
 		this.#settleTools();
 	}
 
-	/** Asks the agent to stop the turn in progress. The turn still ends with its own event. */
 	async cancelTurn(): Promise<void> {
 		if (!this.#turn) return;
 		this.#dialogs.abort();
 		await this.#port.cancel(this.id);
 	}
 
-	endTurn(turn: Turn | undefined) {
-		if (this.#turn === turn) this.#turn = undefined;
+	halt(graceMs = CANCEL_GRACE_MS): Promise<boolean> {
+		const turn = this.#turn;
+		if (!turn) return Promise.resolve(true);
+		this.#halting ??= (async () => {
+			const giveUp = new AbortController();
+			const ended = (async () => {
+				await this.cancelTurn();
+				for (;;) {
+					const event = await turn.next(giveUp.signal);
+					if (!event) return false;
+					if (event.type === "end" || event.type === "failed") return true;
+				}
+			})().catch(() => false);
+			let timer: NodeJS.Timeout | undefined;
+			const grace = new Promise<false>((resolve) => {
+				timer = setTimeout(resolve, graceMs, false);
+			});
+			const confirmed = await Promise.race([ended, grace]);
+			clearTimeout(timer);
+			giveUp.abort();
+			this.endTurn(turn);
+			return confirmed;
+		})();
+		return this.#halting;
 	}
 
-	/** Resolves with the tool's final state, or undefined when the agent never made that call. */
+	endTurn(turn: Turn | undefined) {
+		if (this.#turn === turn) {
+			this.#turn = undefined;
+			this.#halting = undefined;
+		}
+	}
+
 	watchTool(
 		id: string,
 		signal: AbortSignal | undefined,
@@ -324,14 +331,19 @@ export class AcpSession {
 				else onChange(tool);
 			};
 			const abort = () => done(this.#tools.get(id));
-			this.#watchers = put(this.#watchers, id, [...(this.#watchers.get(id) ?? []), watch]);
+			const list = this.#watchers.get(id);
+			if (list) list.push(watch);
+			else this.#watchers.set(id, [watch]);
 			signal?.addEventListener("abort", abort, { once: true });
 		});
 	}
 
 	#unwatch(id: string, watch: (tool: ToolView) => void) {
-		const left = (this.#watchers.get(id) ?? []).filter((other) => other !== watch);
-		this.#watchers = left.length ? put(this.#watchers, id, left) : without(this.#watchers, id);
+		const list = this.#watchers.get(id);
+		if (!list) return;
+		const left = list.filter((other) => other !== watch);
+		if (left.length) this.#watchers.set(id, left);
+		else this.#watchers.delete(id);
 	}
 
 	receive(update: SessionUpdate) {
@@ -344,34 +356,32 @@ export class AcpSession {
 			this.#mergeTool(update);
 		} else if (update.sessionUpdate === "usage_update") {
 			this.#usage = { used: update.used, size: update.size };
-			this.#hooks.changed();
+			this.#hooks.changed("status");
 		} else if (update.sessionUpdate === "config_option_update") {
 			this.#options = update.configOptions;
-			this.#hooks.changed();
+			this.#hooks.changed("catalog");
 		} else if (update.sessionUpdate === "current_mode_update") {
-			// The agent changed its own mode; the mode setting must say so, or selecting it again is skipped.
 			const mode = this.#option("mode");
 			this.#options = this.#options.map((option) =>
 				option === mode ? { ...mode, currentValue: update.currentModeId } : option,
 			);
-			this.#hooks.changed();
+			this.#hooks.changed("catalog");
 		} else if (isPlanUpdate(update)) {
 			this.#plan = nextPlan(this.#plan, update);
-			this.#hooks.changed();
+			this.#hooks.changed("plan");
 		} else if (update.sessionUpdate === "available_commands_update") {
 			this.#commands = update.availableCommands.slice(0, COMMAND_LIMIT).map(agentCommand);
-			this.#hooks.changed();
+			this.#hooks.changed("catalog");
 		} else if (update.sessionUpdate === "session_info_update") {
 			if (update.title !== undefined) this.#title = update.title?.slice(0, TITLE_LIMIT) || undefined;
-			this.#hooks.changed();
+			this.#hooks.changed("status");
 		}
 	}
 
 	async permission(request: RequestPermissionRequest): Promise<RequestPermissionResponse> {
-		// The answer decides the tool call's fate; a status sent with the question cannot.
-		const tool = this.#mergeTool({ ...request.toolCall, status: null });
+		const status = this.#tools.get(request.toolCall.toolCallId)?.status ?? "pending";
+		const tool = this.#upsertTool(request.toolCall, status);
 		const { signal } = this.#dialogs;
-		// A dialog that fails decides nothing, so the request falls back to the agent's reject option.
 		const choice = await this.#hooks.askPermission(tool, request.options, signal).catch(() => undefined);
 		if (signal.aborted) return { outcome: { outcome: "cancelled" } };
 		const picked =
@@ -387,7 +397,6 @@ export class AcpSession {
 			: { outcome: { outcome: "cancelled" } };
 	}
 
-	/** A question asked during the turn; like a permission dialog, it closes when the turn ends. */
 	async elicit(request: CreateElicitationRequest): Promise<CreateElicitationResponse> {
 		const { signal } = this.#dialogs;
 		const cancel: CreateElicitationResponse = { action: "cancel" };
@@ -396,8 +405,12 @@ export class AcpSession {
 	}
 
 	#mergeTool(patch: ToolCallUpdate): ToolView {
+		const status = patch.status ?? this.#tools.get(patch.toolCallId)?.status ?? "pending";
+		return this.#upsertTool(patch, status);
+	}
+
+	#upsertTool(patch: ToolCallUpdate, status: ToolCallStatus): ToolView {
 		const previous = this.#tools.get(patch.toolCallId);
-		const status = patch.status ?? previous?.status ?? "pending";
 		const content = patch.content ?? previous?.content ?? [];
 		const tool: ToolView = {
 			id: patch.toolCallId,
@@ -409,7 +422,6 @@ export class AcpSession {
 			rawOutput: patch.rawOutput ?? previous?.rawOutput,
 			terminalOutput: this.#terminalOutputOf(content),
 			decision: previous?.decision,
-			// Once a call is settled it stays so, even if the agent sends another update for it.
 			settled: previous?.settled === true || status === "completed" || status === "failed",
 		};
 		this.#publish(tool);
@@ -423,18 +435,16 @@ export class AcpSession {
 			.join("\n");
 	}
 
-	/** New output of a client terminal, or undefined once it is released; tool calls showing it are updated. */
-	terminalOutput(terminalId: string, output: string | undefined) {
-		// A released terminal's last output stays in the tool calls that showed it, for this turn.
-		if (output === undefined) {
-			this.#released = new Set([...this.#released, terminalId]);
-			return;
-		}
-		this.#terminals = put(this.#terminals, terminalId, output);
+	terminalOutput(terminalId: string, output: string) {
+		this.#terminals.set(terminalId, output);
 		for (const tool of this.#tools.values()) {
 			const shows = tool.content.some((item) => item.type === "terminal" && item.terminalId === terminalId);
 			if (shows) this.#publish({ ...tool, terminalOutput: this.#terminalOutputOf(tool.content) });
 		}
+	}
+
+	releaseTerminal(terminalId: string) {
+		this.#released.add(terminalId);
 	}
 
 	#settleTools() {
@@ -444,7 +454,7 @@ export class AcpSession {
 	}
 
 	#publish(tool: ToolView) {
-		this.#tools = put(this.#tools, tool.id, tool);
-		for (const watch of this.#watchers.get(tool.id) ?? []) watch(tool);
+		this.#tools.set(tool.id, tool);
+		for (const watch of [...(this.#watchers.get(tool.id) ?? [])]) watch(tool);
 	}
 }

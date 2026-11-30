@@ -7,21 +7,18 @@ import type { SavedSession } from "./client.ts";
 import { anchorFor } from "./conversation.ts";
 import { noUsage } from "./draft.ts";
 import type { Exchange } from "./inbox.ts";
-import { uniqueLabels } from "./labels.ts";
-import { pick } from "./pick.ts";
+import { pick, uniqueLabels } from "./pick.ts";
 
 const MINUTE = "YYYY-MM-DDTHH:MM".length;
 
-/** One label per session, numbered when titles and times repeat. */
 export function labels(saved: readonly SavedSession[]): string[] {
 	const texts = saved.map((session) => {
 		const when = session.updatedAt ? ` — ${session.updatedAt.slice(0, MINUTE).replace("T", " ")}` : "";
 		return `${session.title ?? "Untitled"}${when}`;
 	});
-	return uniqueLabels(texts, (text, n) => `${text} (${n})`);
+	return uniqueLabels(texts);
 }
 
-/** Pi messages for a replayed conversation. Each reply carries the agent session's position. */
 function messages(sessionId: string, exchanges: readonly Exchange[]) {
 	const timestamp = Date.now();
 	return exchanges.flatMap((exchange, index) => {

@@ -8,7 +8,6 @@ import { labels } from "../src/sessions.ts";
 import { fakeUi, said, start, texts } from "./support/pi.ts";
 import { recorder } from "./support/record.ts";
 
-// Three Pi sessions and three agent processes, one after another: allow for a busy machine.
 const THREE_RUNS_MS = 15_000;
 
 test(
@@ -22,7 +21,6 @@ test(
 		const agentSession = anchor.sessionId;
 		await first.stop();
 
-		// Pi's own newSession; the test writes the new session file the way Pi would.
 		const { ui, dialogs } = fakeUi(["hello — 2026-11-25 10:00"]);
 		const opened = recorder<SessionManager>();
 		const browse = await start({

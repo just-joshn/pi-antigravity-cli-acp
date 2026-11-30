@@ -21,11 +21,10 @@ import { Draft } from "./draft.ts";
 import type { AcpSession, ToolView, Turn, TurnEvent } from "./session.ts";
 import { TOOL_NAME } from "./tool.ts";
 
-const CANCEL_GRACE_MS = 5000;
-/** Tool calls the agent starts together arrive as separate updates; wait this long to group them. */
 const TOOL_BATCH_MS = 25;
 const HISTORY_LIMIT = 24_000;
 const TOOL_RESULT_LIMIT = 600;
+const UNFINISHED_LIMIT = 256;
 
 /** Shown when Pi continues a turn the agent no longer runs; it must not look retryable either. */
 export const TURN_LOST =
@@ -40,12 +39,8 @@ export const NOT_RESENT =
 
 interface StreamHost {
 	conversing(piSessionId: string | undefined): boolean;
-	/**
-	 * The agent session in use, opening one if needed. `anchor` is where Pi's transcript last left an
-	 * agent session; the host reopens that session when it is still at that position.
-	 */
-	open(signal: AbortSignal | undefined, anchor: string | undefined): Promise<Conversation>;
-	restart(signal: AbortSignal | undefined, anchor: string | undefined): Promise<Conversation>;
+	open(anchor: string | undefined, signal: AbortSignal | undefined): Promise<Conversation>;
+	restart(anchor: string | undefined, signal: AbortSignal | undefined): Promise<Conversation>;
 	abandon(): void;
 	cancelGraceMs?: number;
 	noteTool(tool: ToolView): void;
@@ -57,10 +52,6 @@ interface TurnPlan {
 	prompt: UserMessage[];
 }
 
-/**
- * Compares Pi's transcript with what the agent session has seen. The last assistant message this
- * provider wrote carries the session's position as its `responseId`; everything after it is new.
- */
 export function planTurn(messages: Message[], anchor: string | undefined): TurnPlan {
 	const { index: ours, anchor: seen } = lastAnchor(messages);
 	const diverged = seen !== anchor;
@@ -117,7 +108,14 @@ export function renderHistory(messages: Message[]): string {
 	return `Conversation so far, supplied by the client as context:\n\n${kept}`;
 }
 
-/** One block of a user message as the agent takes it; an image needs an agent that accepts images. */
+function validatePrompt(plan: TurnPlan, accepts: Conversation["accepts"]) {
+	if (accepts.image) return;
+	const hasImage = plan.prompt.some(
+		(message) => Array.isArray(message.content) && message.content.some((block) => block.type === "image"),
+	);
+	if (hasImage) throw new AcpError("This Antigravity agent does not accept images.");
+}
+
 function agentBlock(block: TextContent | ImageContent, accepts: Conversation["accepts"]): ContentBlock {
 	if (block.type === "text") return { type: "text", text: block.text };
 	if (!accepts.image) throw new AcpError("This Antigravity agent does not accept images.");
@@ -148,36 +146,6 @@ async function applyChoices(session: AcpSession, model: Model<string>, level: Th
 	const effort = effortFor(model, level);
 	if (effort === undefined) return undefined;
 	return (await session.select("thought_level", effort)) === "unavailable" ? undefined : effort;
-}
-
-/**
- * Stops the turn in progress. Resolves false when the agent did not confirm within `graceMs`:
- * the session is then still busy and must not be prompted again.
- */
-export function haltTurn(session: AcpSession, graceMs = CANCEL_GRACE_MS): Promise<boolean> {
-	const { turn } = session;
-	if (!turn) return Promise.resolve(true);
-	return turn.haltOnce(async () => {
-		const giveUp = new AbortController();
-		// A cancel or a read that fails leaves the halt unconfirmed, so the caller abandons the agent.
-		const ended = (async () => {
-			await session.cancelTurn();
-			for (;;) {
-				const event = await turn.next(giveUp.signal);
-				if (!event) return false;
-				if (event.type === "end" || event.type === "failed") return true;
-			}
-		})().catch(() => false);
-		let timer: NodeJS.Timeout | undefined;
-		const grace = new Promise<false>((resolve) => {
-			timer = setTimeout(resolve, graceMs, false);
-		});
-		const confirmed = await Promise.race([ended, grace]);
-		clearTimeout(timer);
-		giveUp.abort();
-		session.endTurn(turn);
-		return confirmed;
-	});
 }
 
 const STOP = {
@@ -238,51 +206,52 @@ class Reply {
 		const { signal, sessionId } = this.#options;
 		signal?.throwIfAborted();
 		if (!this.#host.conversing(sessionId)) throw new AcpError(OUTSIDE_CONVERSATION);
-		// An automatic retry would give the agent the same message twice, repeating whatever it did.
 		const pending = pendingPrompt(this.#context.messages);
 		if (pending.some((message) => this.#unfinished.has(messageKey(message)))) throw new AcpError(NOT_RESENT);
 		const seen = lastAnchor(this.#context.messages).anchor;
 		this.draft.begin();
-		let conversation = await this.#host.open(signal, seen);
+		const conversation = await this.#host.open(seen, signal);
 		signal?.throwIfAborted();
 		this.#conversation = conversation;
 		const plan = planTurn(this.#context.messages, conversation.anchor);
-		const hasPrompt = plan.prompt.length > 0;
-		const running = conversation.session.turn !== undefined;
-		const afterTools = this.#context.messages.at(-1)?.role === "toolResult";
-		if (!hasPrompt && !plan.diverged && afterTools && !running) throw new AcpError(TURN_LOST);
-		if (!hasPrompt && (plan.diverged || !running)) {
-			this.draft.finish("stop");
-			return;
-		}
-		if (hasPrompt) conversation = await this.#prompt(conversation, plan);
 		const tools = getCurrentTools(this.#context.messages);
 		const mirrored = tools.some((tool) => tool.name === TOOL_NAME);
-		const { turn } = conversation.session;
-		if (turn) await this.#relay(conversation, turn, mirrored);
+		if (plan.prompt.length > 0) {
+			const started = await this.#prompt(conversation, plan, seen);
+			await this.#relay(started.conversation, started.turn, mirrored);
+			return;
+		}
+		if (!plan.diverged && conversation.session.turn) {
+			await this.#relay(conversation, conversation.session.turn, mirrored);
+			return;
+		}
+		const afterTools = this.#context.messages.at(-1)?.role === "toolResult";
+		if (!plan.diverged && afterTools) throw new AcpError(TURN_LOST);
+		this.draft.finish("stop");
 	}
 
-	/** Ends whatever the agent was doing and sends the new message, in a new session if the transcript diverged. */
-	async #prompt(current: Conversation, first: TurnPlan): Promise<Conversation> {
+	async #prompt(
+		current: Conversation,
+		first: TurnPlan,
+		seen: string | undefined,
+	): Promise<{ conversation: Conversation; turn: Turn }> {
 		const { signal } = this.#options;
-		const seen = lastAnchor(this.#context.messages).anchor;
-		// Refuse what cannot be sent before stopping the turn in progress for it.
-		promptBlocks(first, current.accepts);
+		validatePrompt(first, current.accepts);
 		let conversation = current;
-		if (!(await haltTurn(conversation.session, this.#host.cancelGraceMs))) {
+		if (!(await conversation.session.halt(this.#host.cancelGraceMs))) {
 			this.#host.abandon();
-			conversation = await this.#host.open(signal, seen);
+			conversation = await this.#host.open(seen, signal);
 		} else if (first.diverged && conversation.session.turns > 0)
-			conversation = await this.#host.restart(signal, seen);
+			conversation = await this.#host.restart(seen, signal);
 		this.#conversation = conversation;
-		const plan = planTurn(this.#context.messages, conversation.anchor);
+		const plan = conversation === current ? first : planTurn(this.#context.messages, conversation.anchor);
 		const prompt = promptBlocks(plan, conversation.accepts);
 		const effort = await applyChoices(conversation.session, this.#model, this.#options.reasoning);
 		if (effort !== undefined) this.draft.update({ providerThinkingLevel: effort });
 		signal?.throwIfAborted();
 		this.#sent = plan.prompt;
-		conversation.startTurn(prompt);
-		return conversation;
+		const turn = conversation.startTurn(prompt);
+		return { conversation, turn };
 	}
 
 	async #relay(active: Conversation, turn: Turn, mirrored: boolean) {
@@ -297,7 +266,6 @@ class Reply {
 		}
 	}
 
-	/** Ends the message with the agent's tool calls, grouping those it started together. */
 	async #mirror(active: Conversation, turn: Turn, first: ToolView) {
 		const add = (tool: ToolView) => this.draft.call(active.mirror(tool), tool);
 		add(first);
@@ -311,6 +279,7 @@ class Reply {
 		active.session.endTurn(turn);
 		this.#stamp(active);
 		if (event.type === "failed") throw new AcpError(event.message);
+		this.#sent = [];
 		const usage = event.usage;
 		this.draft.update({
 			usage: {
@@ -330,14 +299,21 @@ class Reply {
 	}
 
 	async #fail(error: unknown) {
-		this.draft.close();
 		const aborted = error instanceof Aborted || this.#options.signal?.aborted === true;
 		const conversation = this.#conversation;
 		if (aborted && conversation?.session.turn) {
 			this.#stamp(conversation);
-			if (!(await haltTurn(conversation.session, this.#host.cancelGraceMs))) this.#host.abandon();
+			if (!(await conversation.session.halt(this.#host.cancelGraceMs))) this.#host.abandon();
 		}
-		if (!aborted) for (const sent of this.#sent) this.#unfinished.add(messageKey(sent));
+		if (!aborted) {
+			for (const sent of this.#sent) {
+				this.#unfinished.add(messageKey(sent));
+				if (this.#unfinished.size > UNFINISHED_LIMIT) {
+					const oldest = this.#unfinished.values().next().value;
+					if (oldest !== undefined) this.#unfinished.delete(oldest);
+				}
+			}
+		}
 		this.draft.fail(
 			aborted ? "aborted" : "error",
 			aborted
@@ -349,7 +325,6 @@ class Reply {
 	}
 }
 
-/** Identifies a user message across the copies Pi makes of its transcript, in constant space. */
 function messageKey(message: UserMessage): string {
 	const content = createHash("sha256").update(JSON.stringify(message.content)).digest("hex");
 	return `${message.timestamp}:${content}`;

@@ -14,7 +14,6 @@ function sessionOf(anchor: string) {
 	return at.sessionId;
 }
 
-/** Runs one Pi session that talks to the agent, then quits Pi, as a user would. */
 async function earlierRun(prompts: string[]) {
 	const first = await start();
 	for (const prompt of prompts) await first.session.prompt(prompt);
@@ -129,7 +128,6 @@ test("when the agent process dies mid-turn, the message is not sent again and th
 			}),
 	);
 	expect(crashes.length, "the agent got the crashing message once").toBe(1);
-	// The dead agent saved the crashing prompt, which Pi's transcript never answered.
 	expect(log.closes.length, "the reopened session went past Pi's transcript").toBe(1);
 	expect(log.sessions.length).toBe(1);
 	expect(log.prompts.map(texts)).toStrictEqual([["[resource]", "after"]]);

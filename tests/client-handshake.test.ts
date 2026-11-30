@@ -13,7 +13,6 @@ import { answering, recorder } from "./support/record.ts";
 
 type Builder = ReturnType<typeof agent>;
 
-/** Connects the client to a hand-written agent, for replies the scripted agent never sends. */
 async function meet(build: (builder: Builder) => Builder) {
 	const { agentSide, clientSide } = pair();
 	const connection: AgentConnection = build(agent({ name: "bare" })).connect(agentSide);
@@ -229,7 +228,6 @@ test("replays for one session are isolated while other sessions can load", async
 	expect(session?.turns).toBe(1);
 	expect(otherSession?.turns).toBe(1);
 	expect(closes).toStrictEqual(["same"]);
-	// A preview of an already open session must neither divert replay nor close it.
 	expect(await client.readTranscript("same", where)).toStrictEqual([{ user: "question", agent: "answer" }]);
 	expect(closes).toStrictEqual(["same"]);
 });

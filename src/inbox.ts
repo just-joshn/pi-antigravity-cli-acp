@@ -1,7 +1,6 @@
 import type { ContentBlock, SessionUpdate } from "@agentclientprotocol/sdk/unstable";
 
 const EARLY_UPDATE_LIMIT = 64;
-/** Sessions whose early updates are kept at once; the oldest is dropped for a new one. */
 const EARLY_SESSION_LIMIT = 16;
 
 export interface Exchange {
@@ -9,11 +8,18 @@ export interface Exchange {
 	readonly agent: string;
 }
 
-/**
- * Prompt turns an agent replays while it loads a saved session; each starts with the user speaking.
- * With `exchanges`, their text is kept as well.
- */
-interface Replay {
+interface MutableExchange {
+	user: string;
+	agent: string;
+}
+
+interface MutableReplay {
+	turns: number;
+	userSpeaking: boolean;
+	readonly exchanges: MutableExchange[] | undefined;
+}
+
+export interface Replay {
 	readonly turns: number;
 	readonly userSpeaking: boolean;
 	readonly exchanges: readonly Exchange[] | undefined;
@@ -23,14 +29,7 @@ function chunkText(content: ContentBlock): string {
 	return content.type === "text" ? content.text : "";
 }
 
-function extend(exchanges: readonly Exchange[], side: keyof Exchange, text: string) {
-	const last = exchanges.at(-1);
-	if (!last) return exchanges;
-	return [...exchanges.slice(0, -1), { ...last, [side]: last[side] + text }];
-}
-
-/** Updates in which the agent answers; the user's next message starts a new turn after one. */
-const AGENT_TURN = new Set([
+const AGENT_TURN: ReadonlySet<string> = new Set([
 	"agent_message_chunk",
 	"agent_thought_chunk",
 	"tool_call",
@@ -40,38 +39,35 @@ const AGENT_TURN = new Set([
 	"plan_removed",
 ]);
 
-function replayed(replay: Replay, update: SessionUpdate): Replay {
-	const { exchanges } = replay;
-	if (update.sessionUpdate === "user_message_chunk") {
-		const starts = !replay.userSpeaking;
-		const begun = starts && exchanges ? [...exchanges, { user: "", agent: "" }] : exchanges;
-		return {
-			turns: replay.turns + (starts ? 1 : 0),
-			userSpeaking: true,
-			exchanges: begun && extend(begun, "user", chunkText(update.content)),
-		};
-	}
-	const answered =
-		update.sessionUpdate === "agent_message_chunk" && exchanges
-			? extend(exchanges, "agent", chunkText(update.content))
-			: exchanges;
-	return {
-		turns: replay.turns,
-		userSpeaking: replay.userSpeaking && !AGENT_TURN.has(update.sessionUpdate),
-		exchanges: answered,
-	};
+function isReplayOnly(update: SessionUpdate): boolean {
+	return update.sessionUpdate === "user_message_chunk" || AGENT_TURN.has(update.sessionUpdate);
 }
 
-/** Updates for sessions not open yet: the replay of a reopened session, and early settings and usage. */
+function recordReplay(replay: MutableReplay, update: SessionUpdate) {
+	if (update.sessionUpdate === "user_message_chunk") {
+		if (!replay.userSpeaking) {
+			replay.turns += 1;
+			replay.userSpeaking = true;
+			replay.exchanges?.push({ user: "", agent: "" });
+		}
+		const last = replay.exchanges?.at(-1);
+		if (last) last.user += chunkText(update.content);
+		return;
+	}
+	if (update.sessionUpdate === "agent_message_chunk") {
+		const last = replay.exchanges?.at(-1);
+		if (last) last.agent += chunkText(update.content);
+	}
+	if (AGENT_TURN.has(update.sessionUpdate)) replay.userSpeaking = false;
+}
+
 export class Inbox {
 	#early = new Map<string, SessionUpdate[]>();
-	#replays = new Map<string, Replay>();
+	#replays = new Map<string, MutableReplay>();
 
-	/** Starts counting the replay of `sessionId`, keeping its text when `keepText` is set. */
 	startReplay(sessionId: string, keepText: boolean) {
 		this.#early.delete(sessionId);
-		const replay = { turns: 0, userSpeaking: false, exchanges: keepText ? [] : undefined };
-		this.#replays.set(sessionId, replay);
+		this.#replays.set(sessionId, { turns: 0, userSpeaking: false, exchanges: keepText ? [] : undefined });
 	}
 
 	isReplaying(sessionId: string): boolean {
@@ -81,26 +77,31 @@ export class Inbox {
 	endReplay(sessionId: string): Replay | undefined {
 		const replay = this.#replays.get(sessionId);
 		this.#replays.delete(sessionId);
-		return replay;
+		if (!replay) return undefined;
+		return {
+			turns: replay.turns,
+			userSpeaking: replay.userSpeaking,
+			exchanges: replay.exchanges?.map(({ user, agent }) => ({ user, agent })),
+		};
 	}
 
 	hold(sessionId: string, update: SessionUpdate) {
 		const replay = this.#replays.get(sessionId);
-		if (replay) this.#replays.set(sessionId, replayed(replay, update));
-		if (replay && /^(user_message|agent_|tool_call|plan)/.test(update.sessionUpdate)) return;
+		if (replay) {
+			recordReplay(replay, update);
+			if (isReplayOnly(update)) return;
+		}
 		const held = this.#early.get(sessionId) ?? [];
 		if (held.length >= EARLY_UPDATE_LIMIT) return;
 		held.push(update);
 		this.#early.delete(sessionId);
 		this.#early.set(sessionId, held);
-		// Re-inserting a session makes the first entry the least recently updated.
 		if (this.#early.size > EARLY_SESSION_LIMIT) {
 			const oldest = this.#early.keys().next().value;
 			if (oldest !== undefined) this.#early.delete(oldest);
 		}
 	}
 
-	/** The updates held for `sessionId`, which are no longer held. */
 	take(sessionId: string): readonly SessionUpdate[] {
 		const held = this.#early.get(sessionId) ?? [];
 		this.#early.delete(sessionId);

@@ -20,10 +20,8 @@ import { type Exchange, Inbox } from "./inbox.ts";
 import { AcpSession, type AgentPort, type SessionHooks } from "./session.ts";
 import { Terminals } from "./terminal.ts";
 
-/** A failure the user can act on. Its message is shown as is. */
 export class AcpError extends Error {}
 
-/** The agent needs the user to sign in before it can start a session. */
 export class SignInRequired extends AcpError {}
 
 export interface SignInMethod {
@@ -128,12 +126,13 @@ interface Wiring {
 	inbox: Inbox;
 	hooks: SessionHooks;
 	terminals: Terminals;
+	closed: AbortController;
 }
 
 function serve(
 	stream: Stream,
 	identity: ClientIdentity,
-	{ sessions, inbox, hooks, terminals }: Wiring,
+	{ sessions, inbox, hooks, terminals, closed }: Wiring,
 ): ClientConnection {
 	return serveTerminals(client({ name: identity.name }), sessions, terminals)
 		.onRequest(methods.client.session.requestPermission, ({ params }) => {
@@ -145,12 +144,9 @@ function serve(
 				const session = sessions.get(String(params.sessionId));
 				return session ? session.elicit(params) : { action: "cancel" };
 			}
-			// A question outside any session, such as during sign-in; it cannot be interrupted.
-			return hooks.elicit(params, new AbortController().signal);
+			return hooks.elicit(params, closed.signal);
 		})
-		.onNotification(methods.client.elicitation.complete, () => {
-			// Only says the agent finished with a link it showed; nothing in Pi waits for that.
-		})
+		.onNotification(methods.client.elicitation.complete, () => {})
 		.onRequest(methods.client.fs.readTextFile, ({ params }) => readTextFile(params))
 		.onRequest(methods.client.fs.writeTextFile, ({ params }) =>
 			writeTextFile(params, sessions.get(params.sessionId)?.workspaces ?? []),
@@ -210,13 +206,14 @@ export class AcpClient {
 		logout: boolean;
 		list: boolean;
 	};
-	/** Sign-in methods the agent runs itself; terminal methods need a capability Pi does not offer. */
 	readonly signInMethods: readonly SignInMethod[];
 	#connection: ClientConnection;
 	#terminals: Terminals;
 	#sessions: Map<string, AcpSession>;
 	#inbox: Inbox;
 	#hooks: SessionHooks;
+	#closed: AbortController;
+	#port: AgentPort;
 	#loadTails = new Map<string, Promise<void>>();
 
 	private constructor(connection: ClientConnection, wiring: Wiring, hello: Introduced) {
@@ -225,6 +222,18 @@ export class AcpClient {
 		this.#sessions = wiring.sessions;
 		this.#inbox = wiring.inbox;
 		this.#hooks = wiring.hooks;
+		this.#closed = wiring.closed;
+		const { agent } = connection;
+		this.#port = {
+			prompt: (id, prompt) => agent.request(methods.agent.session.prompt, { sessionId: id, prompt }),
+			cancel: (id) => agent.notify(methods.agent.session.cancel, { sessionId: id }),
+			setConfigOption: async (id, configId, value) => {
+				const reply = await agent
+					.request(methods.agent.session.setConfigOption, { sessionId: id, configId, value })
+					.catch(explain(`change ${configId}`));
+				return reply.configOptions;
+			},
+		};
 		this.agent = hello.agent;
 		this.accepts = hello.accepts;
 		this.offers = hello.offers;
@@ -233,11 +242,18 @@ export class AcpClient {
 
 	static async connect(stream: Stream, identity: ClientIdentity, hooks: SessionHooks): Promise<AcpClient> {
 		const sessions = new Map<string, AcpSession>();
-		const terminals = new Terminals((sessionId, terminalId, output) =>
-			sessions.get(sessionId)?.terminalOutput(terminalId, output),
-		);
-		const wiring = { sessions, inbox: new Inbox(), hooks, terminals };
+		const closed = new AbortController();
+		const terminals = new Terminals((sessionId, terminalId, output) => {
+			const session = sessions.get(sessionId);
+			if (output === undefined) session?.releaseTerminal(terminalId);
+			else session?.terminalOutput(terminalId, output);
+		});
+		const wiring = { sessions, inbox: new Inbox(), hooks, terminals, closed };
 		const connection = serve(stream, identity, wiring);
+		void connection.closed.then(
+			() => closed.abort(),
+			() => closed.abort(),
+		);
 		const introduction: InitializeRequest = {
 			protocolVersion: PROTOCOL_VERSION,
 			clientInfo: identity,
@@ -261,12 +277,10 @@ export class AcpClient {
 		return new AcpClient(connection, wiring, introduced(hello));
 	}
 
-	/** Resolves when the connection ends, for whatever reason. */
 	get closed(): Promise<void> {
 		return this.#connection.closed;
 	}
 
-	/** Whether the agent can be given `server`: stdio servers always, HTTP ones if it says so. */
 	takes(server: McpServer): boolean {
 		return this.offers.mcpHttp || !("type" in server);
 	}
@@ -289,31 +303,30 @@ export class AcpClient {
 		return this.#adopt(created.sessionId, created, placed, 0);
 	}
 
-	/**
-	 * Reopens a saved agent session, with its prompt turns counted from the agent's replay.
-	 * Resolves with undefined when the agent cannot load sessions or no longer has this one.
-	 */
 	async loadSession(sessionId: string, where: Workspace): Promise<AcpSession | undefined> {
-		return this.#serializeLoad(sessionId, async () => (await this.#load(sessionId, where, false))?.session);
+		return this.#serializeLoad(sessionId, async () => {
+			const loaded = await this.#loadRaw(sessionId, where, false);
+			if (!loaded) return undefined;
+			return this.#adopt(sessionId, loaded.response, loaded.placed, loaded.replay?.turns ?? 0);
+		});
 	}
 
 	async readTranscript(sessionId: string, where: Workspace): Promise<readonly Exchange[] | undefined> {
 		return this.#serializeLoad(sessionId, async () => {
 			const alreadyOpen = this.#sessions.has(sessionId);
-			const loaded = await this.#load(sessionId, where, true);
+			const loaded = await this.#loadRaw(sessionId, where, true);
 			if (!loaded) return undefined;
-			// Never close a session that was already in use before the preview.
+			const existing = this.#sessions.get(sessionId);
+			for (const update of this.#inbox.take(sessionId)) existing?.receive(update);
 			if (!alreadyOpen) await this.closeSession(sessionId).catch(() => undefined);
-			return loaded.exchanges;
+			return loaded.replay?.exchanges ?? [];
 		});
 	}
 
-	/** The agent's saved conversations for `cwd`, newest first as the agent lists them. */
 	async listSessions(cwd: string): Promise<SavedSession[]> {
 		return this.offers.list ? this.#listPages(cwd, undefined, LIST_PAGES) : [];
 	}
 
-	/** The sessions on this page and those after it, up to `pages` pages; each page names the next. */
 	async #listPages(cwd: string, cursor: string | undefined, pages: number): Promise<SavedSession[]> {
 		const listed = await this.#connection.agent
 			.request(methods.agent.session.list, { cwd, ...(cursor ? { cursor } : {}) })
@@ -338,11 +351,11 @@ export class AcpClient {
 		}
 	}
 
-	async #load(sessionId: string, where: Workspace, keepText: boolean) {
+	async #loadRaw(sessionId: string, where: Workspace, keepText: boolean) {
 		if (!this.offers.load) return undefined;
 		const placed = this.#place(where);
 		this.#inbox.startReplay(sessionId, keepText);
-		const loaded = await this.#connection.agent
+		const response = await this.#connection.agent
 			.request(methods.agent.session.load, { sessionId, ...placed })
 			.catch((error: unknown) => {
 				this.#inbox.endReplay(sessionId);
@@ -350,15 +363,9 @@ export class AcpClient {
 				if (error instanceof RequestError && error.code === RESOURCE_NOT_FOUND) return undefined;
 				return explain("reopen the saved session")(error);
 			});
-		if (!loaded) return undefined;
+		if (!response) return undefined;
 		const replay = this.#inbox.endReplay(sessionId);
-		const existing = this.#sessions.get(sessionId);
-		if (keepText) {
-			for (const update of this.#inbox.take(sessionId)) existing?.receive(update);
-			return { session: existing, exchanges: replay?.exchanges ?? [] };
-		}
-		const session = this.#adopt(sessionId, loaded, placed, replay?.turns ?? 0);
-		return { session, exchanges: replay?.exchanges ?? [] };
+		return { response, placed, replay };
 	}
 
 	async signIn(methodId: string): Promise<void> {
@@ -371,6 +378,7 @@ export class AcpClient {
 
 	async closeSession(sessionId: string): Promise<void> {
 		this.#terminals.releaseSession(sessionId);
+		this.#sessions.get(sessionId)?.dispose();
 		this.#sessions.delete(sessionId);
 		this.#inbox.take(sessionId);
 		if (!this.offers.close) return;
@@ -385,17 +393,6 @@ export class AcpClient {
 		placed: NewSessionRequest,
 		turns: number,
 	): AcpSession {
-		const { agent } = this.#connection;
-		const port: AgentPort = {
-			prompt: (id, prompt) => agent.request(methods.agent.session.prompt, { sessionId: id, prompt }),
-			cancel: (id) => agent.notify(methods.agent.session.cancel, { sessionId: id }),
-			setConfigOption: async (id, configId, value) => {
-				const reply = await agent
-					.request(methods.agent.session.setConfigOption, { sessionId: id, configId, value })
-					.catch(explain(`change ${configId}`));
-				return reply.configOptions;
-			},
-		};
 		const session = new AcpSession(
 			sessionId,
 			{
@@ -406,7 +403,7 @@ export class AcpClient {
 				directories: placed.additionalDirectories ?? [],
 				turns,
 			},
-			port,
+			this.#port,
 			this.#hooks,
 		);
 		this.#sessions.set(session.id, session);
@@ -415,6 +412,9 @@ export class AcpClient {
 	}
 
 	close() {
+		this.#closed.abort();
+		for (const session of this.#sessions.values()) session.dispose();
+		this.#sessions.clear();
 		this.#terminals.releaseAll();
 		this.#connection.close();
 	}

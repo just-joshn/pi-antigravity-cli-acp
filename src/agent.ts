@@ -29,7 +29,6 @@ function executable(file: string): boolean {
 	}
 }
 
-/** Where Zed keeps agents installed from the ACP registry. */
 export function registryRoot(env: Env, platform: string): string {
 	const { HOME, USERPROFILE, XDG_DATA_HOME, LOCALAPPDATA } = env;
 	const home = HOME ?? USERPROFILE ?? "";
@@ -57,7 +56,6 @@ const binarySchema = z.object({
 		.transform((args) => args.filter((arg) => typeof arg === "string")),
 });
 
-/** The launch command the registry lists for this platform, as cached next to the installed agents. */
 function registryCommand(root: string, platform: string): { cmd: string; args: string[] } | undefined {
 	try {
 		const listing = listingSchema.safeParse(JSON.parse(readFileSync(join(root, "registry.json"), "utf8")));
@@ -67,7 +65,6 @@ function registryCommand(root: string, platform: string): { cmd: string; args: s
 		const binary = binarySchema.safeParse(Object.hasOwn(binaries, platform) ? binaries[platform] : undefined);
 		return binary.success ? binary.data : undefined;
 	} catch {
-		// No readable listing: the caller falls back to the binary's usual name.
 		return undefined;
 	}
 }
@@ -99,7 +96,6 @@ export function findRegistryAgent(root: string, platform: string): AgentLaunch |
 	const listed = registryCommand(root, platform);
 	const fallback = platform.startsWith("windows") ? "agy_acp_server.exe" : "agy_acp_server.par";
 	const commandIn = (directory: string) => resolve(join(root, REGISTRY_ID, directory, listed?.cmd ?? fallback));
-	// A copy that cannot run, such as one still installing, leaves the next newest.
 	const [first, ...rest] = installed.flatMap((directory): Installed[] => {
 		const version = versionOf(directory);
 		return version && executable(commandIn(directory)) ? [{ directory, version }] : [];
@@ -109,7 +105,6 @@ export function findRegistryAgent(root: string, platform: string): AgentLaunch |
 	return { command, args: listed?.args ?? [] };
 }
 
-/** Find the exact executable on PATH; on Windows, also try `name.exe`. */
 function onPath(name: string, env: Env, platform: string): string | undefined {
 	const names = platform === "win32" ? [name, `${name}.exe`] : [name];
 	const { PATH = "" } = env;
@@ -123,7 +118,6 @@ function onPath(name: string, env: Env, platform: string): string | undefined {
 	return undefined;
 }
 
-/** Picks the agent to run. `auto` prefers the installed CLI over an editor's registry copy. */
 export function resolveAgent(
 	choice: AgentChoice,
 	env: Env = process.env,

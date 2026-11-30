@@ -2,7 +2,6 @@ import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@e
 
 import { type Antigravity, noSuchMode } from "./antigravity.ts";
 import { AcpError, reasonOf } from "./client.ts";
-import { uniqueLabels } from "./labels.ts";
 import { pick } from "./pick.ts";
 import { openSaved } from "./sessions.ts";
 import { signIn } from "./sign-in.ts";
@@ -15,11 +14,14 @@ async function chooseMode(link: Antigravity, requested: string | undefined, ctx:
 	const modes = session.choices("mode");
 	let id = requested;
 	if (id === undefined) {
-		const labels = uniqueLabels(
-			modes.map((mode) => `${mode.value} — ${mode.description ?? mode.name}`),
-			(label, n) => `${label} (${n})`,
-		);
-		const picked = ctx.hasUI ? await pick(ctx.ui, "Antigravity permission mode", modes, labels) : undefined;
+		const picked = ctx.hasUI
+			? await pick(
+					ctx.ui,
+					"Antigravity permission mode",
+					modes,
+					(mode) => `${mode.value} — ${mode.description ?? mode.name}`,
+				)
+			: undefined;
 		id = picked?.value;
 		if (id === undefined) return;
 	}
@@ -38,7 +40,7 @@ async function showAgent(link: Antigravity, _value: string | undefined, ctx: Ext
 		return;
 	}
 	const { session } = live;
-	const agent = await link.agentInfo();
+	const agent = link.agentInfo();
 	const usage = session.usage;
 	const lines = [
 		`Agent: ${agent?.name ?? "unknown"} ${agent?.version ?? ""}`.trim(),
@@ -75,7 +77,6 @@ async function logOut(link: Antigravity, _value: string | undefined, ctx: Extens
 
 type Subcommand = (link: Antigravity, value: string | undefined, ctx: ExtensionCommandContext) => Promise<void>;
 
-/** /agy's own subcommands; an agent command with one of these names is typed directly instead. */
 const OWN: Record<string, Subcommand> = {
 	status: showAgent,
 	mode: chooseMode,

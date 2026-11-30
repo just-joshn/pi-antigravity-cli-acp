@@ -21,10 +21,6 @@ export function noUsage(): Usage {
 
 type Content = AssistantMessage["content"][number];
 
-/**
- * Writes one Pi assistant message as the agent's events arrive. Every change makes a new message;
- * each event carries the message as it was then.
- */
 export class Draft {
 	readonly events = createAssistantMessageEventStream();
 	#message: AssistantMessage;
@@ -104,6 +100,7 @@ export class Draft {
 	}
 
 	fail(reason: "aborted" | "error", errorMessage: string) {
+		this.close();
 		this.update({ stopReason: reason, errorMessage });
 		this.events.push({ type: "error", reason, error: this.#message });
 	}

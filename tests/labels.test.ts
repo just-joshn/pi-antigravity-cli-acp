@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
 
-import { uniqueLabels } from "../src/labels.ts";
+import { uniqueLabels } from "../src/pick.ts";
 
 const hash = (label: string, n: number) => `${label} #${n}`;
 

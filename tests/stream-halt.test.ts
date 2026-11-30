@@ -3,11 +3,10 @@ import { expect, test } from "vitest";
 
 import { noUsage } from "../src/draft.ts";
 import { AcpSession, type AgentPort } from "../src/session.ts";
-import { haltTurn, NOT_RESENT } from "../src/stream.ts";
+import { NOT_RESENT } from "../src/stream.ts";
 import { initialSession, quietHooks } from "./support/harness.ts";
 import { allow } from "./support/playback.ts";
 
-/** An agent that never answers a prompt and whose connection is gone. */
 const gone: AgentPort = {
 	prompt: () => new Promise(() => {}),
 	cancel: () => Promise.reject(new Error("connection closed")),
@@ -28,16 +27,16 @@ test("stopping a turn sends one cancel for concurrent callers and clears the tur
 	};
 	const session = new AcpSession("s", initialSession, responsive, quietHooks);
 	session.startTurn([]);
-	expect(await Promise.all([haltTurn(session, 1000), haltTurn(session, 1000)])).toStrictEqual([true, true]);
+	expect(await Promise.all([session.halt(1000), session.halt(1000)])).toStrictEqual([true, true]);
 	expect(cancels).toBe(1);
 	expect(session.turn).toBe(undefined);
-	expect(await haltTurn(session, 1000), "nothing to stop").toBe(true);
+	expect(await session.halt(1000), "nothing to stop").toBe(true);
 });
 
 test("stopping a turn of an agent that is gone reports it unconfirmed without throwing", async () => {
 	const dead = new AcpSession("d", initialSession, gone, quietHooks);
 	dead.startTurn([]);
-	expect(await haltTurn(dead, 20)).toBe(false);
+	expect(await dead.halt(20)).toBe(false);
 });
 
 test("an open permission dialog is withdrawn when its turn ends", async () => {

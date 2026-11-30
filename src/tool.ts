@@ -1,17 +1,18 @@
 import { basename } from "node:path";
 
+import type { ToolCallStatus, ToolKind } from "@agentclientprotocol/sdk/unstable";
+
 import { isRecord } from "./guards.ts";
-import { uniqueLabels } from "./labels.ts";
-import { occurrences } from "./occurrences.ts";
+import { uniqueLabels } from "./pick.ts";
 import type { ToolView } from "./session.ts";
 
 export const TOOL_NAME = "antigravity_tool";
 const OUTPUT_LIMIT = 20_000;
 
 export interface ToolDetails {
-	kind: string;
+	kind: ToolKind;
 	title: string;
-	status: string;
+	status: ToolCallStatus;
 	declined: boolean;
 	diffs: { path: string; oldText: string; newText: string }[];
 	output: string;
@@ -30,7 +31,6 @@ export function toolArguments(tool: ToolView) {
 	return { kind: tool.kind, title: named ? title : `${title} ${path}` };
 }
 
-/** Keys under which the Antigravity servers put a command's output in `rawOutput`. */
 const OUTPUT_KEYS = ["output", "combinedOutput", "formatted_output"];
 
 function rawParts(raw: unknown): string[] {
@@ -51,7 +51,6 @@ function outputOf(tool: ToolView): string {
 	return text.length > OUTPUT_LIMIT ? `${text.slice(0, OUTPUT_LIMIT)}\n[output truncated]` : text;
 }
 
-/** The result Pi shows while a mirrored call runs and records once it is done. */
 export function toolResult(tool: ToolView | undefined, state: "running" | "done"): MirrorResult {
 	if (!tool) {
 		return {
@@ -90,10 +89,10 @@ export function toolResult(tool: ToolView | undefined, state: "running" | "done"
 	};
 }
 
-/** Dialog labels for the agent's permission options, made unique when two share a name. */
 export function choiceLabels(options: readonly { name: string; kind: string }[]): string[] {
-	const labels = occurrences(options, ({ name }) => name).map(({ item, of }) =>
-		of > 1 ? `${item.name} [${item.kind.replaceAll("_", " ")}]` : item.name,
+	const groups = Map.groupBy(options, ({ name }) => name);
+	const labels = options.map((item) =>
+		(groups.get(item.name)?.length ?? 0) > 1 ? `${item.name} [${item.kind.replaceAll("_", " ")}]` : item.name,
 	);
 	return uniqueLabels(labels, (label, n) => `${label} #${n}`);
 }

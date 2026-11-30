@@ -1,5 +1,5 @@
 import { statSync } from "node:fs";
-import { delimiter, resolve } from "node:path";
+import { resolve } from "node:path";
 
 import { type ExtensionAPI, getAgentDir } from "@earendil-works/pi-coding-agent";
 
@@ -7,22 +7,10 @@ import type { Workspace } from "./client.ts";
 import { readFlags } from "./flags.ts";
 import { readPiMcpServers } from "./mcp.ts";
 
-export function registerWorkspaceFlags(pi: ExtensionAPI) {
-	pi.registerFlag("agy-dir", {
-		type: "string",
-		description: `More directories the Antigravity agent may work in, separated by "${delimiter}"`,
-	});
-	pi.registerFlag("agy-mcp", {
-		type: "boolean",
-		description: "Give the Antigravity agent Pi's configured MCP servers, besides its own",
-	});
-}
-
 function isDirectory(path: string) {
 	try {
 		return statSync(path, { throwIfNoEntry: false })?.isDirectory() === true;
 	} catch {
-		// A directory Pi may not look into is reported like a missing one.
 		return false;
 	}
 }

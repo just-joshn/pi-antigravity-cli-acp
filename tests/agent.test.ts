@@ -205,7 +205,6 @@ test("stopping an agent that ignores SIGTERM kills it", async () => {
 	});
 	agent.stop();
 	await ended(agent.stream);
-	// The output closes before the killed process is reaped; wait for it to be gone.
 	await vi.waitFor(() => expect(alive(Number(pid))).toBe(false), { timeout: 3000 });
 });
 

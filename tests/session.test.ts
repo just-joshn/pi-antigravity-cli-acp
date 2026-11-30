@@ -97,9 +97,9 @@ test("an agent's plan, commands and title are capped", () => {
 	});
 	session.receive({ sessionUpdate: "session_info_update", title: long });
 	const plan = session.plan;
-	expect.assert(plan && "steps" in plan);
-	expect(plan.steps.length).toBe(100);
-	expect(plan.steps[0]?.content.length).toBe(500);
+	expect.assert(plan);
+	expect(plan.lines.length).toBe(101);
+	expect(plan.lines[1]?.length).toBe(504);
 	expect(session.commands?.length).toBe(200);
 	expect(session.commands?.[0]?.description.length).toBe(500);
 	expect(session.title?.length).toBe(200);
@@ -187,7 +187,7 @@ test("a released terminal's output stays in its tool row after later updates", (
 		content,
 	});
 	session.terminalOutput("t", "hello");
-	session.terminalOutput("t", undefined);
+	session.releaseTerminal("t");
 	session.receive({ sessionUpdate: "tool_call_update", toolCallId: "c", status: "completed" });
 	const shown = session.watchTool("c", undefined, () => {});
 	return expect(shown.then((tool) => tool?.terminalOutput)).resolves.toBe("hello");
@@ -207,7 +207,7 @@ test("a released terminal's output stays when another terminal in the same row w
 		content,
 	});
 	session.terminalOutput("a", "first");
-	session.terminalOutput("a", undefined);
+	session.releaseTerminal("a");
 	session.terminalOutput("b", "second");
 	session.receive({ sessionUpdate: "tool_call_update", toolCallId: "c", status: "completed" });
 	const tool = await session.watchTool("c", undefined, () => {});

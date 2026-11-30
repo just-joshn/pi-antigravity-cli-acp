@@ -12,7 +12,7 @@ import { expect, onTestFinished, test } from "vitest";
 import { type Catalog, PROVIDER, piModels } from "../src/catalog.ts";
 import { Conversation } from "../src/conversation.ts";
 import { noUsage } from "../src/draft.ts";
-import { createStream, haltTurn, TURN_LOST } from "../src/stream.ts";
+import { createStream, TURN_LOST } from "../src/stream.ts";
 import { runMirror, TOOL_NAME } from "../src/tool.ts";
 import { defaultModels, type FakeAgentOptions } from "./support/fake-agent.ts";
 import { connect } from "./support/harness.ts";
@@ -82,7 +82,6 @@ function scriptedHost(client: Client, options: ChatOptions) {
 	};
 }
 
-/** Runs a message's mirrored tool calls and appends their results, as Pi does. */
 async function runTools(host: ReturnType<typeof scriptedHost>, message: AssistantMessage) {
 	const calls = message.content.filter((block) => block.type === "toolCall");
 	const results = await Promise.all(calls.map((call) => host.watch(call.id)));
@@ -122,7 +121,6 @@ async function repliesTo(loop: Loop, model: Model<string>, request: StreamReques
 	return [message, ...(await repliesTo(loop, model, request))];
 }
 
-/** Drives the provider the way Pi's agent loop does: stream, run the mirrored tools, stream again. */
 function piLoop(host: ReturnType<typeof scriptedHost>, mirrorTool: boolean) {
 	let messages: readonly Message[] = [];
 	const add = (...more: Message[]) => {
@@ -535,12 +533,29 @@ test("continuing a turn the agent no longer has says so instead of an empty repl
 	c.add({ role: "user", content: "long task", timestamp: 1 });
 	const first = await c.step();
 	await c.mirror(first.message);
-	// The agent's turn ends while Pi runs the mirrored tools, as when its process restarts.
 	const session = c.conversation()?.session;
 	expect.assert(session);
-	await haltTurn(session, 1000);
+	await session.halt(1000);
 	const { message } = await c.step();
 	expect(message.stopReason).toBe("error");
 	expect(message.errorMessage).toBe(TURN_LOST);
 	expect(isRetryableAssistantError(message), "Pi must not repeat the turn").toBe(false);
+});
+
+test("a clean refusal does not poison a subsequent retry as NOT_RESENT", async () => {
+	let attempt = 0;
+	const c = await chat({
+		script: () => {
+			attempt += 1;
+			return attempt === 1 ? [{ stop: "refusal" }] : [{ say: "allowed now" }];
+		},
+	});
+	c.add({ role: "user", content: "try once", timestamp: 1 });
+	const first = await c.step();
+	expect(first.message.stopReason).toBe("error");
+	expect(first.message.errorMessage).toBe("Antigravity refused this request.");
+	c.rewind(1);
+	const second = await c.step();
+	expect(second.message.stopReason).toBe("stop");
+	expect(second.message.content).toStrictEqual([{ type: "text", text: "allowed now" }]);
 });

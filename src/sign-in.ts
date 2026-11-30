@@ -1,7 +1,6 @@
 import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 
 import type { AcpClient, SignInMethod } from "./client.ts";
-import { uniqueLabels } from "./labels.ts";
 import { pick } from "./pick.ts";
 
 export async function signIn(
@@ -12,11 +11,13 @@ export async function signIn(
 ): Promise<SignInMethod | undefined> {
 	const methods = client.signInMethods;
 	if (!pane?.hasUI || methods.length === 0) return undefined;
-	const labels = methods.map((method) =>
-		method.description ? `${method.name} — ${method.description}` : method.name,
+	const method = await pick(
+		pane.ui,
+		title,
+		methods,
+		(entry) => (entry.description ? `${entry.name} — ${entry.description}` : entry.name),
+		signal,
 	);
-	const shown = uniqueLabels(labels, (label, n) => `${label} (${n})`);
-	const method = await pick(pane.ui, title, methods, shown, signal);
 	signal?.throwIfAborted();
 	if (method) await client.signIn(method.id);
 	return method;

@@ -6,22 +6,10 @@ import { Type } from "typebox";
 
 import { Antigravity, selected } from "./antigravity.ts";
 import { registerAgyCommand } from "./command.ts";
+import { registerFlags } from "./flags.ts";
 import { callLine, resultLines } from "./render.ts";
 import { runMirror, TOOL_NAME, type ToolDetails } from "./tool.ts";
-import { registerWorkspaceFlags } from "./workspace.ts";
 
-function registerFlags(pi: ExtensionAPI) {
-	pi.registerFlag("agy-agent", {
-		type: "string",
-		description: "Antigravity ACP agent to run: auto, cli (agy acp) or registry (installed by Zed)",
-	});
-	pi.registerFlag("agy-mode", {
-		type: "string",
-		description: "Antigravity permission mode to start in, for example default, auto or yolo",
-	});
-}
-
-/** The row's previous component when Pi passes one back, so it is updated rather than rebuilt. */
 function reused(lastComponent: unknown): Text {
 	return lastComponent instanceof Text ? lastComponent : new Text("", 0, 0);
 }
@@ -74,7 +62,6 @@ function registerEvents(pi: ExtensionAPI, link: Antigravity) {
  */
 export default function antigravityAcp(pi: ExtensionAPI) {
 	registerFlags(pi);
-	registerWorkspaceFlags(pi);
 	const link = new Antigravity(pi, join(getAgentDir(), "antigravity", "catalog.json"));
 	link.publish();
 	registerMirrorTool(pi, link);

@@ -8,14 +8,9 @@ import {
 	type TerminalOutputResponse,
 } from "@agentclientprotocol/sdk/unstable";
 
-import { put, without } from "./immutable.ts";
-
-/** Most output reported per terminal, whatever the agent asks for; up to twice this is held between trims. */
 const OUTPUT_LIMIT = 1024 * 1024;
 const KILL_GRACE_MS = 1000;
-/** Output may grow to this many times its limit before it is trimmed, so trims copy rarely. */
 const TRIM_FACTOR = 2;
-/** After the command exits, how long to wait for output still held by processes it left behind. */
 const DRAIN_MS = 1000;
 /** Process groups let a stop reach what the command started; Windows has none to signal. */
 const GROUPS = process.platform !== "win32";
@@ -29,17 +24,14 @@ interface Running {
 	readonly bytes: number;
 	readonly truncated: boolean;
 	readonly limit: number;
-	/** An output report is scheduled; reports are coalesced so a flood of chunks costs one each. */
 	readonly reporting: boolean;
 	readonly exit: TerminalExitStatus | undefined;
 	readonly exited: Promise<TerminalExitStatus>;
 }
 
-/** The last `limit` bytes of `text`, which is longer, cut at a character boundary. */
 function keepEnd(text: string, limit: number): string {
 	const bytes = Buffer.from(text, "utf8");
 	let start = bytes.length - limit;
-	// Continuation bytes are 10xxxxxx; a character starts at the first byte that is not one.
 	while (start < bytes.length && ((bytes[start] ?? 0) & 0xc0) === 0x80) start += 1;
 	return bytes.subarray(start).toString("utf8");
 }
@@ -55,23 +47,16 @@ function signal(child: ChildProcess, name: NodeJS.Signals) {
 		try {
 			process.kill(-child.pid, name);
 			return;
-		} catch {
-			// The group is gone already; signalling the command itself below is harmless.
-		}
+		} catch {}
 	}
 	child.kill(name);
 }
 
-/**
- * Commands the agent runs through Pi (ACP `terminal/*`). Each runs without a shell, in the
- * session's directory unless the agent names another absolute one.
- */
 export class Terminals {
-	#all: ReadonlyMap<string, Running> = new Map();
+	#all = new Map<string, Running>();
 	#count = 0;
 	#report: Report;
 
-	/** `report` hears a terminal's output as it grows, and undefined once it is released. */
 	constructor(report: Report) {
 		this.#report = report;
 	}
@@ -91,7 +76,7 @@ export class Terminals {
 		});
 		this.#count += 1;
 		const terminalId = `pi-terminal-${this.#count}`;
-		this.#all = put(this.#all, terminalId, {
+		this.#all.set(terminalId, {
 			sessionId: request.sessionId,
 			child,
 			output: "",
@@ -102,7 +87,6 @@ export class Terminals {
 			exit: undefined,
 			exited: this.#exited(terminalId, child),
 		});
-		// Decoding per stream keeps a character split across two chunks whole.
 		const append = (text: string) => this.#append(terminalId, text);
 		child.stdout?.setEncoding("utf8").on("data", append);
 		child.stderr?.setEncoding("utf8").on("data", append);
@@ -110,10 +94,11 @@ export class Terminals {
 	}
 
 	output(sessionId: string, terminalId: string): TerminalOutputResponse {
-		// What the agent reads is reported now, so a tool call it finishes next already shows it.
-		if (this.#get(sessionId, terminalId).reporting) this.#reportOutput(terminalId);
-		const kept = trimmed(this.#get(sessionId, terminalId));
-		this.#all = put(this.#all, terminalId, kept);
+		const current = this.#get(sessionId, terminalId);
+		if (current.reporting) this.#reportOutput(terminalId);
+		const latest = this.#get(sessionId, terminalId);
+		const kept = trimmed(latest);
+		if (kept !== latest) this.#all.set(terminalId, kept);
 		const { output, truncated, exit } = kept;
 		return { output, truncated, ...(exit ? { exitStatus: exit } : {}) };
 	}
@@ -131,35 +116,32 @@ export class Terminals {
 
 	release(sessionId: string, terminalId: string): Record<string, never> {
 		this.kill(sessionId, terminalId);
-		// Output not reported yet is reported now, before the terminal is forgotten.
 		if (this.#all.get(terminalId)?.reporting) this.#reportOutput(terminalId);
-		this.#all = without(this.#all, terminalId);
+		this.#all.delete(terminalId);
 		this.#report(sessionId, terminalId, undefined);
 		return {};
 	}
 
 	releaseSession(sessionId: string) {
-		for (const [terminalId, running] of this.#all)
+		for (const [terminalId, running] of [...this.#all])
 			if (running.sessionId === sessionId) this.release(sessionId, terminalId);
 	}
 
 	releaseAll() {
-		for (const [terminalId, running] of this.#all) this.release(running.sessionId, terminalId);
+		for (const [terminalId, running] of [...this.#all]) this.release(running.sessionId, terminalId);
 	}
 
-	/** A terminal of `sessionId`; one session cannot reach another's. */
 	#get(sessionId: string, terminalId: string): Running {
 		const running = this.#all.get(terminalId);
 		if (running?.sessionId !== sessionId) throw RequestError.invalidParams(undefined, `no terminal ${terminalId}`);
 		return running;
 	}
 
-	/** Resolves when the command exits, once its output is in or a moment has passed for it. */
 	#exited(terminalId: string, child: ChildProcess) {
 		return new Promise<TerminalExitStatus>((resolve) => {
 			const end = (exit: TerminalExitStatus) => {
 				const running = this.#all.get(terminalId);
-				if (running && !running.exit) this.#all = put(this.#all, terminalId, { ...running, exit });
+				if (running && !running.exit) this.#all.set(terminalId, { ...running, exit });
 				resolve(running?.exit ?? exit);
 			};
 			const closed = new Promise<void>((done) => child.once("close", () => done()));
@@ -184,7 +166,7 @@ export class Terminals {
 			bytes: running.bytes + Buffer.byteLength(text),
 		};
 		const kept = grown.bytes > TRIM_FACTOR * grown.limit ? trimmed(grown) : grown;
-		this.#all = put(this.#all, terminalId, { ...kept, reporting: true });
+		this.#all.set(terminalId, { ...kept, reporting: true });
 		if (!running.reporting) setImmediate(() => this.#reportOutput(terminalId));
 	}
 
@@ -192,7 +174,7 @@ export class Terminals {
 		const running = this.#all.get(terminalId);
 		if (!running) return;
 		const current = { ...trimmed(running), reporting: false };
-		this.#all = put(this.#all, terminalId, current);
+		this.#all.set(terminalId, current);
 		this.#report(current.sessionId, terminalId, current.output);
 	}
 }

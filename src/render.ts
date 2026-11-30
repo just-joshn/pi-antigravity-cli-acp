@@ -13,7 +13,6 @@ const LABELS: Record<string, string> = {
 	other: "tool",
 };
 
-/** Marks a text that does not end in a newline, as diff does, so adding one shows as a change. */
 const NO_NEWLINE = "\\ No newline at end of file";
 
 function linesOf(text: string): string[] {
