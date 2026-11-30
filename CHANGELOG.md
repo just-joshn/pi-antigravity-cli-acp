@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.2.2 (2026-11-29)
+
+### Fixed
+
+- Keep interactive sign-in outside the 30-second agent startup deadline.
+- Clear partial prompt state on refused turns so retries do not skip unsent history.
+- Validate elicitation form fields before prompting the user to answer or decline.
+- Dispose active sessions cleanly on restart and close, and abort stale dialogs when starting a new turn.
+- Write ACP files and the model catalog atomically, and update cached catalog state only after writes succeed.
+- Bound unfinished stream tracking and tolerate transient GitHub API errors in `scripts/wait-for-main-ci.sh`.
+
+### Changed
+
+- Replace nullable connection and conversation lifecycle fields with discriminated states under a single startup timeout budget.
+- Simplify session halting, terminal release, elicitation parsing, plan state, flag registration, and MCP server expansion.
+- Remove unused helper modules and redundant comments across source, scripts, and tests.
+
 ## 0.2.1 (2026-11-27)
 
 ### Fixed
