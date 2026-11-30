@@ -91,6 +91,12 @@ test("declining, dismissing, or a field Pi cannot ask about ends the form", asyn
 	expect(await answerElicitation(odd, scripted(["Answer"]).dialogs, signal)).toStrictEqual({
 		action: "decline",
 	});
+	const mixed = form({ name: { type: "string" }, shape: { type: "object" } });
+	const mixedDialogs = scripted([]);
+	expect(await answerElicitation(mixed, mixedDialogs.dialogs, signal)).toStrictEqual({
+		action: "decline",
+	});
+	expect(mixedDialogs.shown(), "unsupported forms decline before asking any dialog").toStrictEqual([]);
 	const required = form({ name: { type: "string" } }, ["name"]);
 	expect(
 		await answerElicitation(required, scripted(["Answer", "", "", ""]).dialogs, signal),
