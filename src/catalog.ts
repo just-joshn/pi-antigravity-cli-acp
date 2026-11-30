@@ -1,5 +1,6 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { randomUUID } from "node:crypto";
+import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 
 import type { Api, Model, ThinkingLevel } from "@earendil-works/pi-ai";
 import { z } from "zod";
@@ -8,7 +9,6 @@ import type { AcpSession, AgentCommand, Choice } from "./session.ts";
 
 export const PROVIDER = "antigravity";
 export const API = "antigravity-acp";
-/** Pi model that leaves the agent on whatever model it is configured to use. */
 export const AGENT_DEFAULT = "default";
 
 interface CatalogModel {
@@ -25,7 +25,6 @@ export interface Catalog {
 }
 
 const DEFAULT_CONTEXT_WINDOW = 1_048_576;
-/** Output tokens Pi may budget for one reply; the agent enforces its own limit. */
 const MAX_OUTPUT_TOKENS = 65_536;
 
 export const emptyCatalog: Catalog = {
@@ -40,7 +39,6 @@ type LevelMap = NonNullable<Model<Api>["thinkingLevelMap"]>;
 
 const LEVELS = new Set<string>(PI_LEVELS);
 
-/** Splits per-level model ids such as `gemini-x-high` into each model's levels, in listed order. */
 function levelsByModel(variants: readonly string[]): ReadonlyMap<string, string[]> {
 	const leveled = variants.flatMap((variant) => {
 		const cut = variant.lastIndexOf("-");
@@ -74,7 +72,6 @@ export function learn(catalog: Catalog, session: AcpSession): Catalog {
 	};
 }
 
-/** Pi model entries for the catalog. Pi thinking levels the agent lacks are marked unsupported. */
 export function piModels(catalog: Catalog): Model<typeof API>[] {
 	const base = {
 		provider: PROVIDER,
@@ -108,7 +105,6 @@ const commandSchema = z
 	.object({ name: z.string().min(1), description: z.string(), hint: optionalText })
 	.transform(({ name, description, hint }): AgentCommand => ({ name, description, hint }));
 
-/** Commands saved by an older version may be missing; a malformed entry is dropped. */
 const commandsSchema = z
 	.array(z.unknown())
 	.catch([])
@@ -130,7 +126,6 @@ const catalogSchema = z.object({
 	contextWindow: z.number().positive().catch(DEFAULT_CONTEXT_WINDOW),
 });
 
-/** Reads a saved catalog. A missing or malformed file yields the empty catalog. */
 export function readCatalog(file: string): Catalog {
 	try {
 		const saved = catalogSchema.safeParse(JSON.parse(readFileSync(file, "utf8")));
@@ -141,6 +136,16 @@ export function readCatalog(file: string): Catalog {
 }
 
 export function writeCatalog(file: string, catalog: Catalog) {
-	mkdirSync(dirname(file), { recursive: true });
-	writeFileSync(file, `${JSON.stringify(catalog, null, 2)}\n`);
+	const dir = dirname(file);
+	mkdirSync(dir, { recursive: true });
+	const temp = join(dir, `.${basename(file)}.${randomUUID()}.tmp`);
+	try {
+		writeFileSync(temp, `${JSON.stringify(catalog, null, 2)}\n`);
+		renameSync(temp, file);
+	} catch (error) {
+		try {
+			unlinkSync(temp);
+		} catch {}
+		throw error;
+	}
 }

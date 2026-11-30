@@ -1,5 +1,6 @@
+import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, mkdir, open, realpath } from "node:fs/promises";
+import { lstat, mkdir, open, realpath, rename, unlink } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, normalize, relative, sep } from "node:path";
 import { buffer } from "node:stream/consumers";
 
@@ -11,7 +12,6 @@ import {
 } from "@agentclientprotocol/sdk/unstable";
 
 const MIB = 1024 * 1024;
-/** Largest file the agent may read through Pi, in MiB. */
 const READ_LIMIT_MIB = 16;
 
 function codeOf(error: unknown): string {
@@ -32,11 +32,6 @@ function notRegular(path: string) {
 	return RequestError.invalidParams(undefined, `${path} is not a regular file`);
 }
 
-/**
- * The text of the file at `path`. Devices, pipes and huge files are refused, as they would never
- * finish loading or would exhaust memory. The checks look at the file opened, so it cannot be
- * swapped between check and read; opening does not wait for a pipe's writer.
- */
 async function readChecked(path: string): Promise<string> {
 	const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK).catch((error: unknown) => {
 		const code = codeOf(error);
@@ -47,7 +42,6 @@ async function readChecked(path: string): Promise<string> {
 		const info = await file.stat();
 		if (!info.isFile() && !info.isDirectory()) throw notRegular(path);
 		if (info.size > READ_LIMIT_MIB * MIB) throw tooLarge(path);
-		// At most one byte past the limit is read, so a file that grows after the check is refused too.
 		const bytes = await buffer(file.createReadStream({ end: READ_LIMIT_MIB * MIB, autoClose: false })).catch(
 			(error: unknown) => {
 				throw RequestError.internalError(undefined, `${path} could not be read (${codeOf(error)})`);
@@ -66,7 +60,6 @@ export async function readTextFile({ path, line, limit }: ReadTextFileRequest): 
 	const first = line ?? undefined;
 	const count = limit ?? undefined;
 	if (first === undefined && count === undefined) return { content: text };
-	// ACP's line and limit are whole numbers; a fraction is cut down and a negative count is none.
 	const start = Math.max(Math.trunc(first ?? 1) - 1, 0);
 	const lines = text.split("\n");
 	return {
@@ -74,7 +67,6 @@ export async function readTextFile({ path, line, limit }: ReadTextFileRequest): 
 	};
 }
 
-/** Resolves symlinks in the part of `path` that exists, so a link cannot lead out of the workspace. */
 async function canonical(path: string): Promise<string> {
 	const real = await realpath(path).catch((error: unknown) => {
 		if (codeOf(error) === "ENOENT") return undefined;
@@ -85,42 +77,40 @@ async function canonical(path: string): Promise<string> {
 	return parent === path ? path : join(await canonical(parent), basename(path));
 }
 
-/**
- * Serves ACP `fs/write_text_file`, creating missing parent directories as an editor would.
- * Pi writes only inside the session's workspaces: its directory and any extra ones it was given.
- * The agent's permission mode governs the rest.
- */
 export async function writeTextFile({ path, content }: WriteTextFileRequest, workspaces: readonly string[]) {
 	requireAbsolute(path);
 	const roots = await Promise.all(workspaces.map(canonical));
 	requireInside(roots, await canonical(path));
 	await mkdir(dirname(path), { recursive: true });
-	// The agent can change the tree meanwhile: check the real parent again, and never follow a link
-	// at the file itself.
 	const target = join(await realpath(dirname(path)), basename(path));
 	requireInside(roots, target);
 	// A link at the file itself is refused here, and O_NOFOLLOW closes the moment between this check
 	// and the open. Windows has no O_NOFOLLOW, so there only this check applies. A target that cannot
 	// be examined is left to the open, which reports why.
-	if ((await lstat(target).catch(() => undefined))?.isSymbolicLink()) throw outsideWorkspace();
+	const existing = await lstat(target).catch(() => undefined);
+	if (existing?.isSymbolicLink()) throw outsideWorkspace();
+	if (existing && !existing.isFile()) throw notRegular(path);
+	if (existing && existing.nlink > 1) throw outsideWorkspace();
 	const noFollow = process.platform === "win32" ? 0 : constants.O_NOFOLLOW;
-	// Opening does not wait for a pipe's reader; a pipe with none fails with ENXIO.
-	const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_NONBLOCK | noFollow;
-	const file = await open(target, flags).catch((error: unknown) => {
-		const code = codeOf(error);
-		if (code === "ELOOP") throw outsideWorkspace();
-		if (code === "ENXIO") throw notRegular(path);
-		throw RequestError.internalError(undefined, `${path} could not be written (${code})`);
-	});
+	const temp = join(dirname(target), `.${basename(target)}.${randomUUID()}.tmp`);
+	const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | noFollow;
+	let file: Awaited<ReturnType<typeof open>> | undefined;
 	try {
-		const info = await file.stat();
-		if (!info.isFile()) throw notRegular(path);
-		// A hard link can name a file outside the workspace; it is not emptied or written.
-		if (info.nlink > 1) throw outsideWorkspace();
-		await file.truncate(0);
+		file = await open(temp, flags, existing?.mode ?? 0o666);
 		await file.writeFile(content, "utf8");
-	} finally {
 		await file.close();
+		file = undefined;
+		await rename(temp, target);
+	} catch (error: unknown) {
+		if (file) {
+			try {
+				await file.close();
+			} catch {}
+		}
+		try {
+			await unlink(temp);
+		} catch {}
+		throw RequestError.internalError(undefined, `${path} could not be written (${codeOf(error)})`);
 	}
 	return {};
 }
