@@ -75,8 +75,7 @@ describe("plan GitHub releases from npm", () => {
 		const audit = npmAudit();
 		const [verified] = audit.verified;
 		const [attestation] = verified?.attestationBundles ?? [];
-		expect(attestation).toBeDefined();
-		if (!attestation) throw new Error("Missing test attestation");
+		expect.assert(attestation);
 		const der = Buffer.from(certificate.raw);
 		const workflow = der.indexOf("stage-npm.yml");
 		expect(workflow).toBeGreaterThanOrEqual(0);

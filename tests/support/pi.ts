@@ -43,7 +43,6 @@ export async function agentStore(home: string): Promise<Record<string, unknown[]
 	return Object.fromEntries(listed);
 }
 
-/** A prompt as the agent received it: its text, with other blocks shown by type. */
 export const texts = (prompt: { type: string; text?: string }[] | undefined) =>
 	(prompt ?? []).map((block) => (block.type === "text" ? block.text : `[${block.type}]`));
 
@@ -87,13 +86,11 @@ export function fakeUi(answers: readonly (string | undefined)[] = []) {
 
 interface StartOptions {
 	agy?: boolean;
-	/** Dialogs and notices; Pi's no-op UI supplies everything else. */
 	ui?: Partial<ExtensionUIContext>;
 	flags?: Record<string, string | boolean>;
 	settings?: Parameters<typeof SettingsManager.inMemory>[0];
 	plain?: boolean;
 	home?: string;
-	/** Pi's newSession for commands; without it, the SDK's does nothing. */
 	newSession?: ExtensionCommandContextActions["newSession"];
 	setup?: (home: string) => Promise<void>;
 	ghost?: string;
@@ -101,13 +98,11 @@ interface StartOptions {
 	restore?: boolean;
 }
 
-/** Adds the discovery marker for the scripted `agy` to a scratch PATH. */
 export async function installAgy(home: string) {
 	const name = process.platform === "win32" ? "agy.exe" : "agy";
 	await writeFile(join(home, "bin", name), "", { mode: 0o755 });
 }
 
-/** A scratch HOME whose PATH holds only the scripted `agy`, away from any editor-installed agent. */
 async function scratchHome(options: StartOptions) {
 	const dir = options.home ?? (await scratchDir("ext"));
 	const [work, bin, agentDir] = [join(dir, "work"), join(dir, "bin"), join(dir, "pi")];
@@ -115,7 +110,6 @@ async function scratchHome(options: StartOptions) {
 	await Promise.all([mkdir(work, { recursive: true }), mkdir(bin, { recursive: true })]);
 	await options.setup?.(dir);
 	if (options.agy ?? true) await installAgy(dir);
-	// Keep real discovery and subprocess I/O without asking the OS to execute a shell script.
 	const launcher = vi.spyOn(agent, "launch").mockImplementation((spec, cwd, env) => {
 		expect(spec.command).toBe(join(bin, process.platform === "win32" ? "agy.exe" : "agy"));
 		return launchAgent({ command: process.execPath, args: [fakeAgy, ...spec.args] }, cwd, env);
@@ -123,6 +117,7 @@ async function scratchHome(options: StartOptions) {
 	onTestFinished(() => launcher.mockRestore());
 	vi.stubEnv("PATH", bin);
 	vi.stubEnv("HOME", dir);
+	vi.stubEnv("XDG_DATA_HOME", join(dir, ".local", "share"));
 	vi.stubEnv("USERPROFILE", dir);
 	vi.stubEnv("LOCALAPPDATA", join(dir, "AppData", "Local"));
 	vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
@@ -186,7 +181,6 @@ async function piSession(home: { dir: string; work: string; agentDir: string }, 
 	return session;
 }
 
-/** Resolves once no scripted agent process of this test is running; each marks itself running. */
 async function agentsExited(logFile: string) {
 	const marker = `${basename(logFile)}.running.`;
 	await vi.waitFor(
@@ -200,7 +194,6 @@ async function agentsExited(logFile: string) {
 
 async function agentLog(logFile: string): Promise<ProcessLog> {
 	await agentsExited(logFile);
-	// An agent writes its log as it exits, before it removes its running marker.
 	const recorded: unknown = JSON.parse(await readFile(logFile, "utf8"));
 	if (!isProcessLog(recorded)) throw new Error(`the agent log is incomplete: ${logFile}`);
 	return recorded;

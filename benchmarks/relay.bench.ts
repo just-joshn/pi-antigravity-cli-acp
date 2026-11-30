@@ -23,7 +23,6 @@ const toolTurn: Step[] = [
 	},
 	{ say: "done" },
 ];
-/** `default` leaves the agent on its own model, so the turn needs no model change. */
 const model = (() => {
 	const found = piModels(emptyCatalog).find((entry) => entry.id === AGENT_DEFAULT);
 	if (!found) throw new Error("the catalog has no default model");
@@ -50,7 +49,6 @@ async function sdkTurn(steps: Step[]) {
 			mcpServers: [],
 		});
 		const blocks: ContentBlock[] = [{ type: "text", text: "go" }];
-		// Only the prompt's updates count; the session sends usage and commands when it starts.
 		const before = updates;
 		await connection.agent.request(methods.agent.session.prompt, { sessionId, prompt: blocks });
 		return updates - before;
@@ -60,7 +58,7 @@ async function sdkTurn(steps: Step[]) {
 	}
 }
 
-async function extensionTurn(options: FakeAgentOptions) {
+async function extensionTurn(options: FakeAgentOptions, inspect = false) {
 	const { client: acp, close } = await connect(options);
 	let conversation: Conversation | undefined;
 	const open = async () => {
@@ -81,6 +79,7 @@ async function extensionTurn(options: FakeAgentOptions) {
 	} finally {
 		close();
 	}
+	if (!inspect) return undefined;
 	const message = await reply.result();
 	const text = message.content.map((block) => (block.type === "text" ? block.text : "")).join("");
 	const tool = await conversation?.session.watchTool("t", undefined, () => {});
@@ -88,26 +87,24 @@ async function extensionTurn(options: FakeAgentOptions) {
 }
 
 test(`${CHUNKS} streamed text chunks`, async ({ bench }) => {
-	const run = () => extensionTurn({ script: () => chunks });
 	expect(await sdkTurn(chunks)).toBeGreaterThanOrEqual(CHUNKS);
-	expect((await run()).text).toBe(chunks.map((chunk) => chunk.say).join(""));
+	expect((await extensionTurn({ script: () => chunks }, true))?.text).toBe(chunks.map((chunk) => chunk.say).join(""));
 
 	await bench.compare(
 		bench("ACP SDK alone", async () => {
 			await sdkTurn(chunks);
 		}),
 		bench("through the extension to Pi events", async () => {
-			await run();
+			await extensionTurn({ script: () => chunks });
 		}),
 	);
 });
 
 test("a tool call with 200 KB of output, received but not mirrored", async ({ bench }) => {
-	const run = () => extensionTurn({ script: () => toolTurn });
 	expect(await sdkTurn(toolTurn)).toBeGreaterThanOrEqual(toolTurn.length);
-	const { text, tool } = await run();
-	expect(text).toBe("done");
-	const output = tool?.content.flatMap((item) =>
+	const inspected = await extensionTurn({ script: () => toolTurn }, true);
+	expect(inspected?.text).toBe("done");
+	const output = inspected?.tool?.content.flatMap((item) =>
 		item.type === "content" && item.content.type === "text" ? [item.content.text] : [],
 	);
 	expect(output).toStrictEqual([bigOutput]);
@@ -117,7 +114,7 @@ test("a tool call with 200 KB of output, received but not mirrored", async ({ be
 			await sdkTurn(toolTurn);
 		}),
 		bench("through the extension to Pi events", async () => {
-			await run();
+			await extensionTurn({ script: () => toolTurn });
 		}),
 	);
 });

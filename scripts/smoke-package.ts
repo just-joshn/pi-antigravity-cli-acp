@@ -51,7 +51,6 @@ try {
 		JSON.stringify({ private: true, type: "module", dependencies: { [piName]: piVersion } }),
 		{ mode: 0o600 },
 	);
-	// Reuse the locked host graph, not the project's installed files.
 	const useLock = piVersion === pinnedPi;
 	if (useLock) copyFileSync(resolve(cwd, "package-lock.json"), join(temp, "package-lock.json"));
 	execFileSync(

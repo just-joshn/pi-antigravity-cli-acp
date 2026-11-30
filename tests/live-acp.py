@@ -45,11 +45,11 @@ class Rpc:
     def __init__(self, pipe):
         self.pipe = pipe
         self.pending = queue.Queue()
-        self.answers = ()  # labels, or functions of the offered labels, for upcoming dialogs
-        self.asked = ()  # (title, options) of every dialog shown
+        self.answers = ()
+        self.asked = ()
         self.statuses = ()
-        self.notes = ()  # (type, message) of every notice
-        self.widgets = ()  # (key, lines) of every widget shown or cleared
+        self.notes = ()
+        self.widgets = ()
         threading.Thread(target=self._read, daemon=True).start()
 
     def _read(self):
@@ -187,8 +187,6 @@ def harness_question(rpc, model):
     )
     level = last.get("providerThinkingLevel")
     assert last["model"] == model and level == "low", (last["model"], level)
-    # The agent describes its own harness; nothing Pi sends tells it otherwise. The agent does see
-    # the workspace path and its data directory, which is why both have neutral names here.
     assert "antigravity" in said.lower() and not re.search(r"\bpi\b", said, re.IGNORECASE), said
     ok(f"harness question -> {said.strip()!r}")
 
@@ -262,7 +260,6 @@ def abort(rpc):
     assert aborted["stopReason"] == "aborted"
     _, _, last, said = rpc.turn("Reply with exactly: STILL HERE")
     assert "STILL HERE" in said, said
-    # responseId is "<agent session>/<turn>.<part>": the agent confirmed the cancel, so its session lives on.
     assert aborted["responseId"].split("/")[0] == last["responseId"].split("/")[0], (aborted["responseId"], last["responseId"])
     ok("abort stopped a streaming reply and the next prompt was answered by the same agent session")
 
@@ -392,7 +389,6 @@ def saved_sessions(rpc, marker, agent_session, name):
     rpc.request("new_session")
     rpc.turn("Reply with exactly: NEW")
     before = rpc.request("get_state")["sessionId"]
-    # Newest first: without a title, the earlier session is the second listed.
     rpc.answer(lambda options: next(o for o in options if o.startswith(name)) if name else options[1])
     rpc.command("/agy sessions", "sessions")
     refused = [text for _, text in rpc.notes if "in use here" in text or "no longer has" in text]

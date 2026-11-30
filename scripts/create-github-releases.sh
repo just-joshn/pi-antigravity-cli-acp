@@ -32,13 +32,11 @@ if ! jq -e -s '
   exit 1
 fi
 
-# A successful list distinguishes an absent release from authentication and network failures.
 gh api --paginate --slurp "repos/$GH_REPO/releases" > "$workdir/releases.json"
 jq -e 'type == "array" and all(.[]; type == "array" and all(.[]; type == "object" and (.tag_name | type == "string")))' \
   "$workdir/releases.json" > /dev/null
 
 tag_target() {
-  # An empty result means the tag is absent. A transport error fails the run.
   git ls-remote "https://github.com/$GH_REPO.git" "$1" "$1^{}" |
     awk -v ref="$1" '$2 == ref { base = $1 } $2 == ref "^{}" { peeled = $1 } END { print (peeled != "" ? peeled : base) }'
 }

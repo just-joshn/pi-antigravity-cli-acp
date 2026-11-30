@@ -30,7 +30,6 @@ export type Step =
 	| { fail: string }
 	| { stop: StopReason };
 
-/** A read the agent is still running, for tests that mirror one. */
 export const readCall = {
 	toolCallId: "t1",
 	kind: "read" as const,
@@ -71,7 +70,6 @@ async function ask(pb: Playback, step: Extract<Step, { ask: string }>) {
 	return play(pb, (granted ? step.allowed : step.declined) ?? []);
 }
 
-/** Runs a command in a client terminal, shown in a tool call, and says how it ended. */
 async function runInTerminal(pb: Playback, [command, ...args]: Extract<Step, { run: unknown }>["run"]) {
 	const { client, sessionId } = pb;
 	const { terminalId } = await client.request(methods.client.terminal.create, {
@@ -98,7 +96,6 @@ async function runInTerminal(pb: Playback, [command, ...args]: Extract<Step, { r
 	await say(pb, "agent_message_chunk", `exit ${exit.exitCode}: ${output}`);
 }
 
-/** Performs one step; a stop reason ends the turn. */
 async function perform(pb: Playback, step: Step): Promise<StopReason | undefined> {
 	const { client, sessionId } = pb;
 	if ("say" in step) await say(pb, "agent_message_chunk", step.say);
@@ -109,7 +106,6 @@ async function perform(pb: Playback, step: Step): Promise<StopReason | undefined
 	else if ("raw" in step) await send(pb, step.raw);
 	else if ("run" in step) await runInTerminal(pb, step.run);
 	else if ("elicit" in step) {
-		// A question with an empty session id is about the session being played.
 		const question =
 			"sessionId" in step.elicit && step.elicit.sessionId === "" ? { ...step.elicit, sessionId } : step.elicit;
 		const reply = await client.request(methods.client.elicitation.create, question);

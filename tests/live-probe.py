@@ -87,7 +87,6 @@ class Agent:
             elif method and "id" in message:
                 self.requests = {**self.requests, method: self.requests.get(method, 0) + 1}
                 self._note(f"{method} {json.dumps(message.get('params'))[:300]}")
-                # Answered on its own thread: a command that runs long must not stop the reader.
                 threading.Thread(target=self._respond, args=(message["id"], method, message.get("params") or {}), daemon=True).start()
             elif "id" in message:
                 self.replies = {**self.replies, message["id"]: message}
@@ -122,7 +121,6 @@ class Agent:
         """Keeps a terminal's output as it arrives, so the command never blocks on a full pipe."""
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         for chunk in itertools.chain(iter(lambda: proc.stdout.read1(4096), b""), [None]):
-            # One decoder for the stream keeps a character split across two reads whole.
             text = decoder.decode(b"", final=True) if chunk is None else decoder.decode(chunk)
             with self.lock:
                 self.outputs = {**self.outputs, terminal_id: self.outputs.get(terminal_id, "") + text}
@@ -133,7 +131,7 @@ class Agent:
             command = [params["command"], *params.get("args", [])]
             env = {**os.environ, **{v["name"]: v["value"] for v in params.get("env") or []}}
             proc = subprocess.Popen(command, cwd=params.get("cwd") or self.cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            with self.lock:  # requests arrive on their own threads
+            with self.lock:
                 terminal_id = f"t{len(self.terminals) + 1}"
                 collector = threading.Thread(target=self._collect, args=(terminal_id, proc), daemon=True)
                 self.terminals = {**self.terminals, terminal_id: (proc, collector)}
@@ -146,9 +144,7 @@ class Agent:
                 proc.kill()
             return {}
         if method == "terminal/wait_for_exit":
-            # Waiting blocks only this request's thread.
             code = proc.wait()
-            # The exit is answered once all output is in, or after a second if a child keeps the pipe open.
             collector.join(timeout=1)
             return {"exitCode": code, "signal": None}
         status = {"exitStatus": {"exitCode": proc.returncode, "signal": None}} if proc.poll() is not None else {}

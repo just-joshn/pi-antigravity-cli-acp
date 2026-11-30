@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { Readable, Writable } from "node:stream";
 
 import { type ContentBlock, ndJsonStream } from "@agentclientprotocol/sdk/unstable";
@@ -13,16 +13,11 @@ const entry = (content: string, status: "pending" | "in_progress" | "completed")
 	priority: "medium" as const,
 });
 
-/** Exits the agent process once `file` exists, as if it crashed then. */
 function dieOnceWritten(file: string) {
 	const poll = setInterval(() => {
 		if (existsSync(file)) process.exit(3);
 	}, 10);
 	poll.unref();
-}
-
-function dieSoon(delayMs: number) {
-	setTimeout(() => process.exit(3), delayMs);
 }
 
 const never = new Promise(() => {});
@@ -38,12 +33,10 @@ const colorQuestion = {
 	},
 };
 
-/** What the scripted agent does for a prompt containing a keyword, checked in this order. */
 const SCRIPTS: [keyword: string, steps: () => Step[]][] = [
 	[
 		"die planning",
 		() => {
-			// The command runs after Pi has the plan, since Pi answers the agent in order.
 			dieOnceWritten("planned");
 			const code = "require('fs').writeFileSync('planned', '')";
 			return [
@@ -104,7 +97,7 @@ const SCRIPTS: [keyword: string, steps: () => Step[]][] = [
 	[
 		"crash",
 		() => {
-			dieSoon(0);
+			setTimeout(() => process.exit(3), 0);
 			return [{ say: "Working." }, { hold: never }];
 		},
 	],
@@ -162,25 +155,39 @@ const { log, history } = serveAgent(ndJsonStream(Writable.toWeb(process.stdout),
 	history: isHistory(saved) ? saved : {},
 	idPrefix: `p${process.pid}-`,
 });
-/** Each process marks itself running; the log of the newest-started process is kept. */
 const startedAt = process.hrtime.bigint();
 const running = `${logFile}.running.${process.pid}`;
 if (logFile) writeFileSync(running, "");
+function writeAtomic(target: string, data: string) {
+	const temp = `${target}.${process.pid}.tmp`;
+	writeFileSync(temp, data);
+	renameSync(temp, target);
+}
+
 const save = () => {
-	if (store) writeFileSync(store, JSON.stringify(history()));
-	if (!logFile) return;
-	const previous: unknown = JSON.parse(readFileSync(logFile, { encoding: "utf8", flag: "a+" }) || "{}");
-	const { startedAt: recorded } = isRecord(previous) ? previous : { startedAt: undefined };
-	const earlier = typeof recorded === "string" ? recorded : "0";
-	const newer = !/^\d+$/.test(earlier) || BigInt(earlier) < startedAt;
-	const record = {
-		...log,
-		argv: process.argv.slice(2),
-		cwd: process.cwd(),
-		startedAt: String(startedAt),
-	};
-	if (newer) writeFileSync(logFile, JSON.stringify(record));
-	rmSync(running, { force: true });
+	try {
+		if (!logFile) {
+			if (store) writeAtomic(store, JSON.stringify(history()));
+			return;
+		}
+		let previous: unknown = {};
+		try {
+			previous = JSON.parse(readFileSync(logFile, "utf8"));
+		} catch {}
+		const { startedAt: recorded } = isRecord(previous) ? previous : { startedAt: undefined };
+		const earlier = typeof recorded === "string" ? recorded : "0";
+		const newer = !/^\d+$/.test(earlier) || BigInt(earlier) < startedAt;
+		if (store && newer) writeAtomic(store, JSON.stringify(history()));
+		const record = {
+			...log,
+			argv: process.argv.slice(2),
+			cwd: process.cwd(),
+			startedAt: String(startedAt),
+		};
+		if (newer) writeAtomic(logFile, JSON.stringify(record));
+	} finally {
+		if (logFile) rmSync(running, { force: true });
+	}
 };
 const quit = () => process.exit(0);
 process.on("exit", save);

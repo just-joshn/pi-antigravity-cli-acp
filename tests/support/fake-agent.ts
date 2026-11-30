@@ -28,24 +28,17 @@ interface FakeModel {
 export interface FakeAgentOptions {
 	script: Script;
 	models?: FakeModel[];
-	/** Config option id for the effort selector; the two Antigravity servers name it differently. */
 	effortId?: string;
 	variants?: boolean;
 	image?: boolean;
 	plain?: boolean;
 	commands?: AvailableCommand[];
 	ghosts?: string[];
-	/** Start signed out: session/new and session/load need authenticate first. */
 	signedOut?: boolean;
-	/** Accept additional workspace directories, as `agy` does. */
 	directories?: boolean;
-	/** Accept MCP servers over HTTP; `agy` 1.5.17 does not. */
 	mcpHttp?: boolean;
-	/** Offer session/load and session/close, as `agy` does. */
 	restore?: boolean;
-	/** Saved conversations by session id, each a list of prompts; kept across agent processes. */
 	history?: Readonly<Record<string, readonly ContentBlock[][]>>;
-	/** Prefix for new session ids, so ids from different agent processes do not collide. */
 	idPrefix?: string;
 }
 
@@ -123,7 +116,6 @@ function configure(offer: Offer, current: SessionState, configId: string, value:
 	return { ...current, model: value, effort };
 }
 
-/** Both Antigravity servers also list every model once per thinking level. */
 function variants(offer: Offer) {
 	const first = offer.models[0];
 	return {
@@ -145,7 +137,6 @@ const TURN_USAGE = {
 	cachedWriteTokens: 0,
 };
 
-/** Replays a saved conversation the way `agy` does on session/load: each prompt, then a reply. */
 async function replay(client: AgentContext, sessionId: string, prompts: readonly ContentBlock[][]) {
 	for (const prompt of prompts) {
 		for (const content of prompt)
@@ -157,7 +148,6 @@ async function replay(client: AgentContext, sessionId: string, prompts: readonly
 			sessionId,
 			update: {
 				sessionUpdate: "agent_message_chunk",
-				// A reply per prompt, so a replay that mixes up turns is visible.
 				content: {
 					type: "text",
 					text: `(earlier reply to ${prompt.map((block) => ("text" in block ? block.text : "")).join("")})`,
@@ -382,7 +372,6 @@ class FakeAgent {
 	}
 }
 
-/** What the real servers send before session/new returns: context usage and their commands. */
 async function announce(client: AgentContext, sessionId: string, options: FakeAgentOptions) {
 	const usage = { sessionUpdate: "usage_update" as const, used: 0, size: 1_000_000 };
 	await client.notify(methods.client.session.update, { sessionId, update: usage });
