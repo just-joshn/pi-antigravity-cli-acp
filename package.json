@@ -39,7 +39,7 @@
 		"verify": "npm run check && npm run test:coverage && npm run audit && npm run pack:check && npm run test:package"
 	},
 	"dependencies": {
-		"@agentclientprotocol/sdk": "2.12.0",
+		"@agentclientprotocol/sdk": "2.12.1",
 		"zod": "4.6.7"
 	},
 	"devDependencies": {
